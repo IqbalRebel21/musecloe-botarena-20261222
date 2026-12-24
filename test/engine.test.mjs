@@ -143,4 +143,86 @@ check('custom bot', () => {
   assert.equal(duelTimeline(log).length, 60);
 });
 
+// Explicit tie: equal valid bids always go to Seat 1, in both legs
+// (so each bot wins its tied orders only while sitting in Seat 1).
+check('tie goes to Seat 1 in both legs', () => {
+  const always = (id) => ({ id, name: id, bid: (s) => (s.cost + 2 <= s.order.ceiling && s.myCapacity >= s.order.capacity ? s.cost + 2 : null) });
+  const log = runDuel('tie-1', always('tie-a'), always('tie-b'));
+  let ties = 0;
+  for (const leg of log.legs) for (const e of leg.entries) {
+    const valid = e.seats.filter((s) => s.valid);
+    if (valid.length === 2 && valid[0].bid === valid[1].bid) {
+      ties++;
+      assert.equal(e.winnerSeat, 1);
+      assert.match(e.why, /seat priority/);
+    }
+  }
+  assert.ok(ties > 10, 'expected many ties, got ' + ties);
+});
+
+// Invalid bids never win: at/below cost, above ceiling, non-integer,
+// and bidding without capacity all lose to a lone valid bid / nobody.
+check('invalid bids and passes never win', () => {
+  const mk = (id, fn) => ({ id, name: id, bid: fn });
+  const honest = mk('honest', (s) => (s.cost + 1 <= s.order.ceiling && s.myCapacity >= s.order.capacity ? s.cost + 1 : null));
+  const cheats = [
+    mk('at-cost', (s) => s.cost),
+    mk('below-cost', (s) => s.cost - 1),
+    mk('above-ceiling', (s) => s.order.ceiling + 5),
+    mk('fractional', (s) => s.cost + 1.5),
+    mk('always-pass', () => null),
+    mk('throws', () => { throw new Error('boom'); }),
+  ];
+  for (const cheat of cheats) {
+    const log = runDuel('cheat-1', cheat, honest);
+    assert.equal(log.totals[cheat.id], 0, cheat.id + ' must score 0');
+    for (const e of duelTimeline(log)) {
+      const mine = e.seats.find((s) => s.botId === cheat.id);
+      assert.equal(mine.valid, false);
+      assert.notEqual(e.winnerSeat, mine.seat);
+    }
+  }
+  const bothPass = runDuel('pass-1', mk('p1', () => null), mk('p2', () => null));
+  assert.equal(bothPass.winnerId, null);
+  assert.deepEqual(Object.values(bothPass.totals), [0, 0]);
+  assert.ok(duelTimeline(bothPass).every((e) => e.winnerSeat === null && /Nobody wins/.test(e.why)));
+});
+
+// Capacity exhaustion: a bot that spends all 24 cannot win further
+// orders even with the lowest bid; capacity never goes negative.
+check('capacity exhaustion blocks further wins', () => {
+  const greedy = { id: 'greedy', name: 'Greedy',
+    bid: (s) => (s.cost + 1 <= s.order.ceiling ? s.cost + 1 : null) }; // bids even when short
+  const passive = { id: 'passive', name: 'Passive', bid: () => null };
+  const log = runDuel('cap-1', greedy, passive);
+  for (const leg of log.legs) {
+    const greedySeat = leg.leg === 1 ? 1 : 2; // seats swap in leg 2
+    const fin = leg.final[greedySeat - 1];
+    assert.ok(fin.capacityLeft >= 0);
+    assert.equal(fin.spent + fin.capacityLeft, START_CAPACITY);
+    let spent = 0;
+    for (const e of leg.entries) {
+      if (spent + e.capacity > START_CAPACITY) assert.notEqual(e.winnerSeat, greedySeat);
+      if (e.winnerSeat === greedySeat) { spent += e.capacity; assert.ok(spent <= START_CAPACITY); }
+    }
+    assert.equal(spent, fin.spent);
+  }
+});
+
+// Determinism hash: stable across runs, changes with seed and with bots;
+// tampered export fails hash verification on import.
+check('hash determinism + tamper detection', () => {
+  const a = runDuel('hash-1', REFERENCE_BOTS[0], REFERENCE_BOTS[1]);
+  assert.equal(a.hash, runDuel('hash-1', REFERENCE_BOTS[0], REFERENCE_BOTS[1]).hash);
+  assert.match(a.hash, /^[0-9a-f]{8}$/);
+  assert.notEqual(a.hash, runDuel('hash-2', REFERENCE_BOTS[0], REFERENCE_BOTS[1]).hash);
+  assert.notEqual(a.hash, runDuel('hash-1', REFERENCE_BOTS[1], REFERENCE_BOTS[0]).hash);
+  const round = importDuelLogJSON(exportDuelLogJSON(a));
+  assert.equal(round.hashVerified, true);
+  assert.deepEqual(round.totals, a.totals);
+  const tampered = JSON.parse(exportDuelLogJSON(a));
+  tampered.legs[0].entries[0].profit += 99;
+  assert.equal(importDuelLogJSON(JSON.stringify(tampered)).hashVerified, false);
+});
+
 console.log('\nAll ' + passed + ' engine test groups passed.');

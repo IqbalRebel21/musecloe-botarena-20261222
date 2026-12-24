@@ -35,18 +35,27 @@ Any static HTTP server over `game/` works too (`game/index.html` is the root).
 
 ## Screens
 
-1. **Arena / live duel** — choose bot A, bot B and a seed; play order by
-   order with both bids, the winner, capacity left and running score
-   visible; play, pause, step forward and back, scrub, click any order.
-2. **Replay** — open any finished duel from its seed, step through every
-   order, read why each order was won or lost; seed and duel-log hash are
-   set large, and a re-run button verifies determinism live.
+1. **Arena / live duel** — choose bot A, bot B and a seed; two delivery
+   trucks face off over the parcel on the arena floor, sealed bids reveal
+   as chips, and a bid ladder (cost → ceiling, both bids marked, ties
+   stacked) shows why the winner won. Capacity is a 24-segment wagon,
+   profit-per-capacity and orders won sit under each bot, and below are
+   the cumulative 60-step score race (biggest swing starred) and the
+   both-legs order map. Play, pause, step forward/back, scrub, or click
+   any order cell.
+2. **Replay** — deliberately unlike the arena: seed and duel-log hash set
+   large, a determinism panel that re-runs the duel from the seed and
+   verifies the identical log/hash, a clickable 60-step timeline with the
+   seat-swap line in the middle, and a scrollable order log giving every
+   result with its reason (tie → Seat 1, lowest bid, pass, invalid).
 3. **Leaderboard** — round-robin of all built-in bots (each pair listed
    both ways, both seat orders in every duel) with wins, draws, losses,
-   league points (3 per win, 1 per draw) and average score.
+   league points (3 per win, 1 per draw), average score, profit per
+   capacity, a head-to-head points matrix, and per-bot style cards.
 4. **Version comparison** — bot version X (v1) vs version Y (v2) against
    the same three opponents on the same seeds: totals, per-opponent
-   difference, and every order where the result changed.
+   difference bars, and the biggest orders where the result changed
+   (full changed-order list expandable).
 5. **Developer page** — the bot interface, add-your-own-bot, and JSON
    export/import of a full duel log (hash verified on import).
 

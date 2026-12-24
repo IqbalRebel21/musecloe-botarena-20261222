@@ -1,7 +1,8 @@
 // BotArena app — five screens over one deterministic duel engine:
-// Arena (live duel), Replay (seed + log hash, why each order was won),
-// Leaderboard (round-robin), Version comparison, Developer page
-// (bot interface + exportDuelLogJSON / importDuelLogJSON).
+// Arena (live duel on an arena floor), Replay (60-step timeline + reason
+// log + hash verification), Leaderboard (round-robin + head-to-head
+// matrix), Version comparison, Developer page (bot interface +
+// exportDuelLogJSON / importDuelLogJSON).
 import {
   runDuel, duelTimeline, runningTotals, runRoundRobin, compareVersions,
   exportDuelLogJSON, importDuelLogJSON,
@@ -14,10 +15,10 @@ const params = new URLSearchParams(location.search);
 
 const state = {
   screen: params.get('shot') || 'arena',
-  botAId: 'sprint-v1',
-  botBId: 'taktik-v1',
-  seed: params.get('seed') || 'arena-58',
-  step: Number(params.get('step') || 12),
+  botAId: params.get('a') || 'taktik-v1',
+  botBId: params.get('b') || 'marge-v1',
+  seed: params.get('seed') || 'arena-350',
+  step: Number(params.get('step') || 38),
   playing: false,
   timer: null,
   customBots: [],
@@ -56,46 +57,118 @@ function snapshot(log, step) {
   const totals = runningTotals(log, step);
   const entry = step > 0 ? timeline[step - 1] : null;
   const leg = entry ? entry.leg : 1;
-  const cap = {};
-  for (const b of log.bots) cap[b.id] = START_CAPACITY;
+  const cap = {}, won = {}, spent = {};
+  for (const b of log.bots) { cap[b.id] = START_CAPACITY; won[b.id] = 0; spent[b.id] = 0; }
   if (entry) entry.seats.forEach((s, i) => { cap[s.botId] = entry.capacityAfter[i]; });
-  const won = {};
-  for (const b of log.bots) won[b.id] = 0;
+  let biggest = null, ties = 0;
   for (let i = 0; i < step; i++) {
     const e = timeline[i];
-    if (e.winnerSeat) won[e.seats[e.winnerSeat - 1].botId]++;
+    if (e.winnerSeat) {
+      const id = e.seats[e.winnerSeat - 1].botId;
+      won[id]++; spent[id] += e.capacity;
+      if (!biggest || e.profit > biggest.profit) biggest = { step: i + 1, entry: e, profit: e.profit, botId: id };
+    }
+    const valid = e.seats.filter((s) => s.valid);
+    if (valid.length === 2 && valid[0].bid === valid[1].bid) ties++;
   }
-  return { timeline, totals, entry, leg, cap, won };
+  return { timeline, totals, entry, leg, cap, won, spent, biggest, ties };
 }
 
 function header() {
   const tabs = [['arena', '⚔ Arena'], ['replay', '↺ Replay'], ['leaderboard', '🏆 Leaderboard'],
     ['compare', '⇄ Compare versions'], ['developer', '</> Developer']];
   return `<header class="top">
-    <div><div class="logo">BOT<span class="arena">ARENA</span></div></div>
-    <div class="tagline">Autonomous bots duel over sealed-bid delivery orders.
-      Every duel replays move by move from its seed.</div>
+    <div class="logo">BOT<span class="arena">ARENA</span></div>
+    <div class="tagline">Sealed-bid delivery duels for autonomous bots — replay every move from its seed.</div>
     <nav class="tabs">${tabs.map(([id, label]) =>
       `<button data-screen="${id}" class="${state.screen === id ? 'active' : ''}">${label}</button>`).join('')}</nav>
   </header>
   <div class="rules-strip">
-    <span><b>${ORDERS_PER_DUEL} orders</b> · cap 1–5 · ceiling 8–28</span>
-    <span>start <b>${START_CAPACITY} cap</b> · cost <b>${COST_PER_UNIT}/unit</b></span>
+    <span><b>${ORDERS_PER_DUEL} orders</b> · size 1–5 · ceiling 8–28</span>
+    <span>start <b>${START_CAPACITY} capacity</b> · cost <b>${COST_PER_UNIT}/unit</b></span>
     <span>valid: <b>cost &lt; bid ≤ ceiling</b> · lowest wins</span>
     <span>ties → <b>Seat ${SEAT_PRIORITY} priority</b></span>
-    <span><b>twice, seats swapped</b> · higher total wins</span>
+    <span>played <b>twice, seats swapped</b> · higher total wins</span>
   </div>`;
 }
 
-function seedHashBlock(log, huge = false) {
-  if (huge) return `<div class="huge-seed">seed ${esc(log.seed)}<br><span class="hash">log #${log.hash}</span></div>`;
+function seedHashBlock(log) {
   return `<div class="seedhash"><div class="cap">SEED · DUEL-LOG HASH</div>
     <div class="seed">${esc(log.seed)}</div><div class="hash">#${log.hash}</div></div>`;
 }
-
 function botOptions(selected) {
   return roster().map((b) =>
     `<option value="${b.id}" ${b.id === selected ? 'selected' : ''}>${esc(b.name)}</option>`).join('');
+}
+
+// Distinct avatar per bot family: bolt / coin / compass / dice / crosshair / shield.
+function avatarSVG(bot) {
+  const c = bot.color, ink = '#071224';
+  const shapes = {
+    sprint: `<polygon points="36,6 16,38 29,38 24,58 48,26 34,26" fill="${ink}"/>`,
+    marge: `<circle cx="32" cy="32" r="19" fill="none" stroke="${ink}" stroke-width="6"/>
+      <text x="32" y="43" text-anchor="middle" font-size="30" font-weight="900" fill="${ink}">$</text>`,
+    taktik: `<circle cx="32" cy="32" r="20" fill="none" stroke="${ink}" stroke-width="5"/>
+      <polygon points="32,14 39,32 32,50 25,32" fill="${ink}"/><circle cx="32" cy="32" r="4" fill="${c}"/>`,
+    zufall: `<rect x="13" y="13" width="38" height="38" rx="9" fill="none" stroke="${ink}" stroke-width="5"/>
+      ${[[23, 23], [41, 23], [32, 32], [23, 41], [41, 41]].map(([x, y]) => `<circle cx="${x}" cy="${y}" r="4.5" fill="${ink}"/>`).join('')}`,
+    sniper: `<circle cx="32" cy="32" r="17" fill="none" stroke="${ink}" stroke-width="5"/>
+      <path d="M32 6v14M32 44v14M6 32h14M44 32h14" stroke="${ink}" stroke-width="6"/><circle cx="32" cy="32" r="4" fill="${ink}"/>`,
+    wall: `<path d="M32 7l19 7v16c0 13-8 21-19 27C21 51 13 43 13 30V14z" fill="none" stroke="${ink}" stroke-width="5"/>
+      <path d="M22 32h20M32 20v24" stroke="${ink}" stroke-width="5"/>`,
+  };
+  const inner = shapes[bot.family] ||
+    `<text x="32" y="45" text-anchor="middle" font-size="36" font-weight="900" fill="${ink}">${esc(bot.glyph || '?')}</text>`;
+  return `<svg class="avatar" viewBox="0 0 64 64" role="img" aria-label="${esc(bot.name)} avatar">
+    <rect x="2" y="2" width="60" height="60" rx="15" fill="${c}"/>${inner}</svg>`;
+}
+
+// Delivery truck in the bot's colour, facing right (CSS flips the right one).
+function truckSVG(bot, won, flip = false) {
+  // The right truck is CSS-mirrored; counter-mirror its label so it reads.
+  const label = flip
+    ? `<text x="-47" y="39" text-anchor="middle" font-size="19" font-weight="900" fill="#071224" transform="scale(-1 1)">${esc(bot.name.replace(/ v\d$/, '').toUpperCase())}</text>`
+    : `<text x="47" y="39" text-anchor="middle" font-size="19" font-weight="900" fill="#071224">${esc(bot.name.replace(/ v\d$/, '').toUpperCase())}</text>`;
+  return `<svg class="${won ? 'won' : ''}" viewBox="0 0 150 74" width="132" aria-hidden="true" style="display:block">
+    <rect x="4" y="8" width="86" height="44" rx="7" fill="${bot.color}"/>
+    <rect x="4" y="8" width="86" height="44" rx="7" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="2"/>
+    ${label}
+    <path d="M90 52V24h24l20 16v12z" fill="${bot.color}" opacity=".82"/>
+    <path d="M97 30h14l12 10H97z" fill="#bfe9ff"/>
+    <rect x="4" y="50" width="130" height="6" fill="#0a142c"/>
+    <circle cx="30" cy="62" r="10" fill="#0a142c" stroke="#c7d5f5" stroke-width="3"/>
+    <circle cx="112" cy="62" r="10" fill="#0a142c" stroke="#c7d5f5" stroke-width="3"/>
+    ${won ? '<text x="47" y="6" text-anchor="middle" font-size="15">★</text>' : ''}
+  </svg>`;
+}
+
+function wagon(bot, capLeft) {
+  return `<div class="wagon" title="Capacity left ${capLeft} of ${START_CAPACITY}">${
+    Array.from({ length: START_CAPACITY }, (_, i) =>
+      `<i style="${i < capLeft ? 'background:' + bot.color : ''}"></i>`).join('')}</div>`;
+}
+
+// Bid ladder: cost .. ceiling track, both bids marked, winner starred.
+function bidLadder(entry, log) {
+  if (!entry) return '';
+  const lo = Math.min(entry.cost, ...entry.seats.filter((s) => !s.pass).map((s) => s.bid));
+  const hi = Math.max(entry.ceiling, ...entry.seats.filter((s) => !s.pass).map((s) => s.bid));
+  const pos = (v) => Math.max(4, Math.min(96, (v - lo) / Math.max(1, hi - lo) * 100));
+  const placed = entry.seats.filter((s) => !s.pass);
+  const overlap = placed.length === 2 && Math.abs(pos(placed[0].bid) - pos(placed[1].bid)) < 20;
+  const marks = entry.seats.map((s, i) => {
+    if (s.pass) return '';
+    const bot = botById(s.botId);
+    const star = entry.winnerSeat === s.seat ? '★ ' : '';
+    const below = overlap && i === 1 ? ' below' : '';
+    return `<span class="mark${below}" style="left:${pos(s.bid)}%;background:${bot.color}">${star}${esc(bot.name.replace(/ v\d$/, ''))} ${s.bid}</span>`;
+  }).join('');
+  const passNote = entry.seats.filter((s) => s.pass)
+    .map((s) => esc(s.botName) + ' passed').join(' · ');
+  return `<div class="ladder"><div class="lt"><span>BID LADDER — lower wins${overlap ? ' · tied bids stacked' : ''}</span>
+    <span>${passNote}</span></div>
+    <div class="track" style="${overlap ? 'margin-bottom:24px' : ''}">${marks}</div>
+    <div class="lt"><span>cost ${entry.cost} (bid must beat it)</span><span>ceiling ${entry.ceiling}</span></div></div>`;
 }
 
 function botCard(bot, snap, entry) {
@@ -108,42 +181,62 @@ function botCard(bot, snap, entry) {
         ? (isWinner ? '★ WINNING BID · +' + entry.profit + ' profit' : 'valid bid')
         : '✗ invalid: ' + esc(seat.reason)}</div>`;
   const capLeft = snap.cap[bot.id];
+  const eff = snap.spent[bot.id] ? (snap.totals[bot.id] / snap.spent[bot.id]).toFixed(2) : '—';
   return `<div class="botcard ${isWinner ? 'winner' : ''}" style="border-top:8px solid ${bot.color}">
     <div class="seat">SEAT ${seatNo}${seatNo === SEAT_PRIORITY ? ' · TIE PRIORITY' : ''} · LEG ${snap.leg} OF 2</div>
-    <div style="display:flex;gap:14px;align-items:center">
-      <div class="avatar" style="background:${bot.color}">${esc(bot.glyph)}</div>
+    <div style="display:flex;gap:12px;align-items:center;margin-top:3px">
+      ${avatarSVG(bot)}
       <div><div class="bname">${esc(bot.name)}</div>
       <div class="bigscore">${snap.totals[bot.id]} <small>POINTS</small></div></div>
     </div>
     <div class="blurb">${esc(bot.blurb)}</div>
-    <div class="bidbox"><div class="caplabel" style="margin:0"><span>HIDDEN BID REVEALED</span><span>${snap.won[bot.id]} orders won</span></div>${bidHtml}</div>
-    <div class="caplabel"><span>Capacity left</span><span>${capLeft} / ${START_CAPACITY}</span></div>
-    <div class="capbar"><div style="width:${(capLeft / START_CAPACITY) * 100}%;background:${bot.color}"></div></div>
+    <div class="bidbox"><div class="caplabel" style="margin:0"><span>BID REVEALED</span><span>${snap.won[bot.id]} won</span></div>${bidHtml}</div>
+    <div class="caplabel"><span>🚚 Capacity left (wagon)</span><span>${capLeft} / ${START_CAPACITY}</span></div>
+    ${wagon(bot, capLeft)}
+    <div class="statrow">
+      <div class="stat"><b>${snap.spent[bot.id]}</b><span>cap spent</span></div>
+      <div class="stat"><b>${eff}</b><span>profit / cap</span></div>
+      <div class="stat"><b>${snap.won[bot.id]}</b><span>orders won</span></div>
+    </div>
   </div>`;
 }
 
-function orderStrip(log, snap) {
-  const legEntries = log.legs[snap.leg - 1].entries;
-  const curIndex = snap.entry ? snap.entry.index : -1;
-  const revealedInLeg = snap.stepInLeg;
-  return `<div class="strip">${legEntries.map((e) => {
-    const winner = e.winnerSeat ? e.seats[e.winnerSeat - 1] : null;
-    const shown = e.index < revealedInLeg;
-    const bg = shown && winner ? botColor(winner.botId) : shown ? '#3a2f10' : '#16223f';
-    const fg = shown && winner ? '#0a0f1e' : '#a9bce0';
-    return `<div class="cell ${e.index === curIndex ? 'cur' : ''} ${shown ? '' : 'future'}"
-      data-goto="${(snap.leg - 1) * 30 + e.index + 1}" title="Order #${e.index + 1}"
-      style="background:${bg};color:${fg}">#${e.index + 1}<small>${e.capacity}u · ≤${e.ceiling}</small></div>`;
-  }).join('')}</div>
+function transport(final) {
+  return `<div class="transport-row"><div class="transport">
+    <button class="act ghost" id="toStart" ${state.step === 0 ? 'disabled' : ''}>⏮ Start</button>
+    <button class="act ghost" id="stepBack" ${state.step === 0 ? 'disabled' : ''}>◀ Step back</button>
+    <button class="act" id="playPause">${state.playing ? '⏸ Pause' : final ? '↺ Play again' : '▶ Play'}</button>
+    <button class="act ghost" id="stepFwd" ${final ? 'disabled' : ''}>Step forward ▶</button>
+    <button class="act ghost" id="toEnd" ${final ? 'disabled' : ''}>End ⏭</button>
+  </div>
+  <input type="range" id="scrub" min="0" max="60" value="${state.step}" aria-label="Scrub through all 60 orders"></div>`;
+}
+
+// 60-cell order map: leg 1 row, leg 2 row (seats swapped), click to jump.
+function orderMap(log, step) {
+  const rows = log.legs.map((leg, li) => `
+    <div class="rowlab">LEG ${li + 1}${li ? ' ⇄' : ''}</div>` +
+    leg.entries.map((e) => {
+      const idx = li * 30 + e.index;
+      const shown = idx < step;
+      const winner = e.winnerSeat ? e.seats[e.winnerSeat - 1] : null;
+      const bg = shown && winner ? botColor(winner.botId) : shown ? '#4a3a12' : '#16223f';
+      const fg = shown && winner ? '#071224' : '#a9bce0';
+      return `<div class="cell ${idx === step - 1 ? 'cur' : ''} ${shown ? '' : 'future'}"
+        data-goto="${idx + 1}" title="Leg ${li + 1} order #${e.index + 1}: ${e.capacity}u, ceiling ${e.ceiling}"
+        style="background:${bg};color:${fg}">#${e.index + 1}<small>${shown && winner ? '+' + e.profit : e.capacity + 'u'}</small></div>`;
+    }).join('')).join('');
+  return `<div class="strip">${rows}</div>
   <div class="legend">
     <span><span class="swatch" style="background:${botColor(log.bots[0].id)}"></span>${esc(log.bots[0].name)} wins</span>
     <span><span class="swatch" style="background:${botColor(log.bots[1].id)}"></span>${esc(log.bots[1].name)} wins</span>
-    <span><span class="swatch" style="background:#3a2f10"></span>nobody (no valid bid)</span>
-    <span>cell = order · capacity units · pay ceiling · click a cell to jump</span>
+    <span><span class="swatch" style="background:#4a3a12"></span>nobody</span>
+    <span>click a cell to jump</span>
   </div>`;
 }
 
-function scoreChart(log, step) {
+// Cumulative-score race chart over all 60 steps, biggest swing marked.
+function scoreChart(log, step, snap) {
   const [a, b] = log.bots;
   const series = { [a.id]: [0], [b.id]: [0] };
   const totals = { [a.id]: 0, [b.id]: 0 };
@@ -152,145 +245,266 @@ function scoreChart(log, step) {
     series[a.id].push(totals[a.id]); series[b.id].push(totals[b.id]);
   });
   const max = Math.max(10, ...series[a.id], ...series[b.id]);
+  const X = (i) => 34 + i / 60 * 500, Y = (v) => 104 - v / max * 92;
   const pts = (id) => series[id].slice(0, step + 1)
-    .map((v, i) => (i / 60 * 560 + 10).toFixed(1) + ',' + (86 - v / max * 76).toFixed(1)).join(' ');
-  return `<svg viewBox="0 0 580 96" width="100%" height="84" role="img" aria-label="Running score chart">
-    <line x1="290" y1="4" x2="290" y2="90" stroke="#35508c" stroke-dasharray="4 4"/>
-    <text x="292" y="16" fill="#8fa6d4" font-size="12" font-weight="700">seats swap</text>
-    <polyline points="${pts(a.id)}" fill="none" stroke="${botColor(a.id)}" stroke-width="3.5"/>
-    <polyline points="${pts(b.id)}" fill="none" stroke="${botColor(b.id)}" stroke-width="3.5"/>
-  </svg>`;
+    .map((v, i) => X(i).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ');
+  const big = snap.biggest;
+  const bigMark = big ? `<circle cx="${X(big.step)}" cy="${Y(series[big.botId][big.step])}" r="6"
+      fill="#facc15" stroke="#071224" stroke-width="2"/>
+    <text x="${Math.max(38, Math.min(400, X(big.step) + 9))}" y="${Math.max(14, Y(series[big.botId][big.step]) - 8)}"
+      fill="#facc15" font-size="13" font-weight="900">★ biggest swing +${big.profit} (step ${big.step})</text>` : '';
+  return `<svg viewBox="0 0 580 118" width="100%" height="74" role="img" aria-label="Cumulative score race chart, 60 steps">
+    <line x1="${X(30)}" y1="6" x2="${X(30)}" y2="106" stroke="#facc15" stroke-dasharray="4 4" opacity=".7"/>
+    <text x="${X(30) + 5}" y="17" fill="#facc15" font-size="12" font-weight="800">seats swap</text>
+    <text x="2" y="${Y(max) + 4}" fill="#8fa6d4" font-size="12" font-weight="700">${max}</text>
+    <text x="2" y="108" fill="#8fa6d4" font-size="12" font-weight="700">0</text>
+    <polyline points="${pts(a.id)}" fill="none" stroke="${botColor(a.id)}" stroke-width="3.5" stroke-linejoin="round"/>
+    <polyline points="${pts(b.id)}" fill="none" stroke="${botColor(b.id)}" stroke-width="3.5" stroke-linejoin="round"/>
+    ${bigMark}
+    <text x="${X(step) - 4}" y="117" fill="#fff" font-size="12" font-weight="800" text-anchor="end">step ${step}/60</text>
+  </svg>
+  <div class="legend" style="margin-top:0">
+    <span><span class="swatch" style="background:${botColor(a.id)}"></span>${esc(a.name)} <b style="color:#fff">${snap.totals[a.id]}</b></span>
+    <span><span class="swatch" style="background:${botColor(b.id)}"></span>${esc(b.name)} <b style="color:#fff">${snap.totals[b.id]}</b></span>
+    <span>${snap.ties} ties → Seat ${SEAT_PRIORITY}</span>
+  </div>`;
 }
 
-function duelScreen(isReplay) {
+// --- Arena: live duel ---------------------------------------------------------
+function arenaScreen() {
   const log = state.log;
   const snap = snapshot(log, state.step);
-  snap.stepInLeg = state.step === 0 ? 0 : ((state.step - 1) % 30) + 1;
   const entry = snap.entry;
   const botA = botById(log.bots[0].id), botB = botById(log.bots[1].id);
-  const demand = log.orders.reduce((s, o) => s + o.capacity, 0);
+  const seatBot = entry ? entry.seats.map((s) => botById(s.botId)) : [botA, botB];
   const final = state.step >= 60;
   const winnerName = log.winnerId ? log.bots.find((b) => b.id === log.winnerId).name : null;
+  const chip = (s, side) => s.pass
+    ? `<span class="bidchip ${side}" style="background:#475569;color:#fff">PASS</span>`
+    : `<span class="bidchip ${side}" style="background:${botColor(s.botId)}">${entry.winnerSeat === s.seat ? '★ ' : ''}bid ${s.bid}</span>`;
+  const floor = entry ? `<div class="floor"><div class="lane"></div>
+      <div class="truck left ${entry.winnerSeat === 1 ? 'won' : ''}" style="width:132px">${truckSVG(seatBot[0], entry.winnerSeat === 1)}</div>
+      <div class="truck right ${entry.winnerSeat === 2 ? 'won' : ''}" style="width:132px">${truckSVG(seatBot[1], entry.winnerSeat === 2, true)}</div>
+      ${chip(entry.seats[0], 'left')}${chip(entry.seats[1], 'right')}
+      <div class="parcel"><svg width="50" height="43" viewBox="0 0 58 50">
+        <rect x="4" y="12" width="50" height="34" rx="5" fill="#d97706" stroke="#fbbf24" stroke-width="2"/>
+        <path d="M4 24h50M29 12v34" stroke="#92400e" stroke-width="3"/>
+        <text x="29" y="10" text-anchor="middle" font-size="12" font-weight="900" fill="#fde68a">ORDER #${entry.index + 1}</text>
+      </svg><div style="font-size:15px;font-weight:900;color:#fde68a">${'▰'.repeat(entry.capacity)}${'▱'.repeat(5 - entry.capacity)} ${entry.capacity}u</div></div>
+      <div class="vs">SEAT 1 ⟵ sealed bids ⟶ SEAT 2 · lowest wins</div>
+    </div>` : `<div class="floor"><div class="lane"></div>
+      <div class="truck left" style="width:132px">${truckSVG(botA, false)}</div>
+      <div class="truck right" style="width:132px">${truckSVG(botB, false, true)}</div>
+      <div class="vs">Press play — bids reveal together, lowest valid bid takes the parcel</div></div>`;
   const center = entry ? `
     <div class="leg">LEG ${entry.leg} OF 2 · ${entry.leg === 1 ? 'SEATS AS LISTED' : 'SEATS SWAPPED'} · STEP ${state.step}/60</div>
-    <div class="ordno">Order #${entry.index + 1} of ${ORDERS_PER_DUEL}</div>
-    <div class="pips">${'▰'.repeat(entry.capacity)}${'▱'.repeat(5 - entry.capacity)}</div>
+    <div class="ordno">Order #${entry.index + 1} of ${ORDERS_PER_DUEL} — who delivers it cheapest?</div>
+    ${floor}
     <div class="order-facts">
       <div class="fact"><div class="v">${entry.capacity}</div><div class="k">CAPACITY UNITS</div></div>
       <div class="fact"><div class="v">${entry.ceiling}</div><div class="k">PAY CEILING</div></div>
       <div class="fact"><div class="v">${entry.cost}</div><div class="k">COST (${COST_PER_UNIT}×${entry.capacity})</div></div>
+      <div class="fact"><div class="v">${entry.winnerSeat ? '+' + entry.profit : '0'}</div><div class="k">WINNER PROFIT</div></div>
     </div>
+    ${bidLadder(entry, log)}
     <div class="why ${entry.winnerSeat ? '' : 'nobody'}">${esc(entry.why)}</div>`
     : `<div class="leg">LEG 1 OF 2 · SEATS AS LISTED</div>
-       <div class="ordno">Ready — ${demand} capacity demanded, only ${START_CAPACITY * 2} supplied</div>
+       <div class="ordno">Ready — ${log.orders.reduce((s, o) => s + o.capacity, 0)} capacity demanded, only ${START_CAPACITY * 2} supplied</div>
+       ${floor}
        <p class="muted">Both bots bid blind on every order. Press play or step forward:
        bids reveal together, the lowest valid bid wins, Seat ${SEAT_PRIORITY} takes ties.</p>`;
-  const controls = isReplay ? `
-    <div class="controls">
-      <div><label>Replay seed</label><input type="text" id="seedInput" value="${esc(state.seed)}" size="14"></div>
+  return `<div class="controls">
+      <div><label>Bot A</label><select id="botA">${botOptions(state.botAId)}</select></div>
+      <div><label>Bot B</label><select id="botB">${botOptions(state.botBId)}</select></div>
+      <div><label>Seed</label><input type="text" id="seedInput" value="${esc(state.seed)}" size="13"></div>
+      <button class="act" id="newDuel">New duel</button>
+      <button class="act ghost" id="randomSeed">🎲 Random seed</button>
+      ${seedHashBlock(log)}
+    </div>
+  <div class="duel-grid">
+    ${botCard(botA, snap, entry)}
+    <div class="panel center-order">${center}
+      ${transport(final)}
+      ${final ? `<div class="versus">${winnerName ? '🏆 ' + esc(winnerName) + ' wins ' : '🤝 Draw '}
+        ${log.totals[log.bots[0].id]} – ${log.totals[log.bots[1].id]}</div>` : ''}
+    </div>
+    ${botCard(botB, snap, entry)}
+  </div>
+  <div class="bottom-grid">
+    <div class="panel"><h3>📈 Score race — cumulative, all 60 steps</h3>${scoreChart(log, state.step, snap)}</div>
+    <div class="panel"><h3>🗺 Order map — both legs, who took what</h3>${orderMap(log, state.step)}</div>
+  </div>`;
+}
+
+// Short reason tag for the replay log list.
+function reasonTag(e) {
+  if (!e.winnerSeat) return 'nobody — no valid bid (' +
+    e.seats.map((s) => s.botName + ' ' + (s.pass ? 'passed' : 'invalid')).join(', ') + ')';
+  const w = e.seats[e.winnerSeat - 1], l = e.seats[2 - e.winnerSeat];
+  const how = l.pass ? l.botName + ' passed'
+    : !l.valid ? l.botName + ' invalid (' + l.reason + ')'
+    : l.bid === w.bid ? 'tie ' + w.bid + ' → Seat ' + SEAT_PRIORITY + ' priority'
+    : 'lowest bid beats ' + l.bid;
+  return `<b style="color:${botColor(w.botId)}">${esc(w.botName)}</b> +${e.profit} — ${esc(how)}`;
+}
+
+// --- Replay: timeline + reason log + hash verification -----------------------
+function replayScreen() {
+  const log = state.log;
+  const snap = snapshot(log, state.step);
+  const entry = snap.entry;
+  const botA = botById(log.bots[0].id), botB = botById(log.bots[1].id);
+  const final = state.step >= 60;
+  // Real verification, computed on every render: re-run from the seed.
+  const rerun = runDuel(log.seed, botById(log.bots[0].id), botById(log.bots[1].id));
+  const verified = rerun.hash === log.hash && JSON.stringify(rerun.legs) === JSON.stringify(log.legs);
+  const ticks = snap.timeline.map((e, i) => {
+    const winner = e.winnerSeat ? e.seats[e.winnerSeat - 1] : null;
+    const bg = winner ? botColor(winner.botId) : '#4a3a12';
+    return (i === 30 ? '<div class="swapline" title="Seats swap here"></div>' : '') +
+      `<button class="tick ${i === state.step - 1 ? 'cur' : ''} ${i < state.step ? '' : 'future'}"
+        data-goto="${i + 1}" title="Step ${i + 1}: leg ${e.leg} order #${e.index + 1}"
+        style="background:${bg}">${e.index + 1}</button>`;
+  }).join('');
+  const logRows = snap.timeline.map((e, i) => `
+    <div class="logrow ${i === state.step - 1 ? 'cur' : ''} ${i < state.step ? '' : 'future'}"
+      data-goto="${i + 1}" ${i === state.step - 1 ? 'id="logCur"' : ''}>
+      <span class="ord">L${e.leg} #${e.index + 1} · ${e.capacity}u</span>
+      <span class="bids">${e.seats.map((s) => s.pass ? 'pass' : s.bid).join(' vs ')}</span>
+      <span class="reason">${reasonTag(e)}</span>
+    </div>`).join('');
+  const miniBid = (s) => {
+    const bot = botById(s.botId);
+    const won = entry.winnerSeat === s.seat;
+    return `<div class="bidbox" style="margin:0;${won ? 'border-color:#facc15;border-style:solid' : ''}">
+      <div class="caplabel" style="margin:0"><span style="color:${bot.color}">${esc(bot.name)} · SEAT ${s.seat}</span>
+      <span>${won ? '★ +' + entry.profit : ''}</span></div>
+      <div class="bid">${s.pass ? 'PASS' : s.bid}</div>
+      <div class="bidstate">${s.pass ? 'no bid' : s.valid ? (won ? 'winning bid' : 'valid, beaten') : '✗ ' + esc(s.reason)}</div></div>`;
+  };
+  const detail = entry ? `
+    <div class="leg" style="font-size:14px;font-weight:900;letter-spacing:.11em;color:#facc15">
+      STEP ${state.step}/60 · LEG ${entry.leg} OF 2 · ${entry.leg === 1 ? 'SEATS AS LISTED' : 'SEATS SWAPPED'}</div>
+    <div class="ordno" style="font-size:23px;font-weight:900">Order #${entry.index + 1} — ${entry.capacity}u · ceiling ${entry.ceiling} · cost ${entry.cost}</div>
+    <div class="minibids">${entry.seats.map(miniBid).join('')}</div>
+    ${bidLadder(entry, log)}
+    <div class="why ${entry.winnerSeat ? '' : 'nobody'}">${esc(entry.why)}</div>
+    <div class="legend" style="margin-top:7px;font-size:14px">
+      <span>Score so far <b style="color:#fff">${snap.totals[botA.id]} – ${snap.totals[botB.id]}</b></span>
+      <span>capacity left <b style="color:#fff">${snap.cap[botA.id]} / ${snap.cap[botB.id]}</b></span>
+      <span>★ biggest swing <b style="color:#facc15">${snap.biggest ? '+' + snap.biggest.profit + ' @ step ' + snap.biggest.step : '—'}</b></span>
+      <span>${snap.ties} ties → Seat ${SEAT_PRIORITY}</span></div>`
+    : `<div class="ordno" style="font-size:26px;font-weight:900">Step into the replay</div>
+       <p class="muted">Scrub the 60-step timeline or click any log row. Every order states
+       why it was won or lost — ties, passes and invalid bids included.</p>`;
+  return `<div class="controls">
+      <div><label>Replay seed</label><input type="text" id="seedInput" value="${esc(state.seed)}" size="13"></div>
       <div><label>Bot A</label><select id="botA">${botOptions(state.botAId)}</select></div>
       <div><label>Bot B</label><select id="botB">${botOptions(state.botBId)}</select></div>
       <button class="act" id="openReplay">Open replay from seed</button>
       <button class="act ghost" id="verifyReplay">Re-run &amp; verify hash</button>
       <span class="muted" id="verifyOut"></span>
     </div>
-    <div class="panel" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap">
-      ${seedHashBlock(log, true)}
-      <div class="muted" style="max-width:520px;font-size:17px">Same seed + same bots = exactly the same
-      duel log, every time. Step through all 60 orders (30, then seats swapped);
-      each order states <b>why</b> it was won or lost, ties included.</div>
-    </div>`
-    : `<div class="controls">
-      <div><label>Bot A</label><select id="botA">${botOptions(state.botAId)}</select></div>
-      <div><label>Bot B</label><select id="botB">${botOptions(state.botBId)}</select></div>
-      <div><label>Seed</label><input type="text" id="seedInput" value="${esc(state.seed)}" size="14"></div>
-      <button class="act" id="newDuel">New duel</button>
-      <button class="act ghost" id="randomSeed">🎲 Random seed</button>
-      ${seedHashBlock(log)}
-    </div>`;
-  const logRows = snap.timeline.slice(Math.max(0, state.step - 7), state.step).map((e) => `
-    <tr class="${entry && e === entry ? 'cur' : ''}">
-      <td>L${e.leg} #${e.index + 1}</td><td>${e.capacity}u</td><td>≤${e.ceiling}</td>
-      <td>${e.seats.map((s) => s.pass ? 'pass' : s.bid).join(' vs ')}</td>
-      <td>${e.winnerSeat ? esc(e.seats[e.winnerSeat - 1].botName) + ' +' + e.profit : 'nobody'}</td>
-    </tr>`).join('');
-  return `${controls}
-  <div class="duel-grid">
-    ${botCard(botA, snap, entry)}
-    <div class="panel center-order">${center}
-      <div class="transport">
-        <button class="act ghost" id="toStart" ${state.step === 0 ? 'disabled' : ''}>⏮ Start</button>
-        <button class="act ghost" id="stepBack" ${state.step === 0 ? 'disabled' : ''}>◀ Step back</button>
-        <button class="act" id="playPause">${state.playing ? '⏸ Pause' : final ? '↺ Play again' : '▶ Play'}</button>
-        <button class="act ghost" id="stepFwd" ${final ? 'disabled' : ''}>Step forward ▶</button>
-        <button class="act ghost" id="toEnd" ${final ? 'disabled' : ''}>End ⏭</button>
-      </div>
-      <input type="range" id="scrub" min="0" max="60" value="${state.step}" aria-label="Scrub through the duel">
-      ${final ? `<div class="versus">${winnerName ? '🏆 ' + esc(winnerName) + ' wins ' : '🤝 Draw '}
-        ${log.totals[log.bots[0].id]} – ${log.totals[log.bots[1].id]}</div>` : ''}
+  <div class="replay-top">
+    <div class="panel"><div class="cap" style="font-size:11px;letter-spacing:.14em;color:#8fa6d4;font-weight:800">REPLAYING FROM SEED · DUEL-LOG HASH</div>
+      <div class="huge-seed">seed ${esc(log.seed)} <span class="hash">log #${log.hash}</span></div>
+      <div class="swapdiag">
+        <span class="box" style="border-color:${botA.color}">Leg 1: ${esc(botA.name)} = Seat 1</span> ⇄
+        <span class="box" style="border-color:${botB.color}">Leg 2: ${esc(botB.name)} = Seat 1</span>
+      </div></div>
+    <div class="panel"><h3>🔒 Determinism check</h3>
+      <div class="verify-ok">${verified ? '✓ Re-ran from seed: identical 60-order log, hash #' + rerun.hash : '✗ Hash mismatch #' + rerun.hash}</div>
+      <p class="muted" style="margin:4px 0 0">Final: <b style="color:#fff">${esc(botA.name)} ${log.totals[botA.id]} – ${log.totals[botB.id]} ${esc(botB.name)}</b>
+      ${log.winnerId ? '· 🏆 ' + esc(log.bots.find((b) => b.id === log.winnerId).name) : '· draw'}.
+      Same seed + same bots = this exact log, every time. Export/import it as JSON on the Developer tab.</p>
     </div>
-    ${botCard(botB, snap, entry)}
   </div>
-  <div class="panel" style="margin-top:14px">
-    <h3>Leg ${snap.leg} order map — who took what</h3>
-    ${orderStrip(log, snap)}
+  <div class="panel" style="margin-top:8px">
+    <h3 style="display:flex;justify-content:space-between"><span>⏩ 60-step timeline — click any order</span>
+      <span style="color:#facc15">step ${state.step}/60 · leg ${snap.leg} ${snap.leg === 2 ? '(seats swapped)' : ''}</span></h3>
+    <div class="timeline">${ticks}</div>
+    <div class="legend" style="margin-top:3px"><span>◀ leg 1 orders 1–30</span>
+      <span style="color:#facc15">┆ seats swap</span><span>leg 2 same orders ▶</span>
+      <span><span class="swatch" style="background:${botA.color}"></span>${esc(botA.name)}</span>
+      <span><span class="swatch" style="background:${botB.color}"></span>${esc(botB.name)}</span>
+      <span><span class="swatch" style="background:#4a3a12"></span>nobody</span></div>
+    ${transport(final)}
   </div>
-  <div class="grid2" style="margin-top:14px">
-    <div class="panel"><h3>Running score — both legs</h3>${scoreChart(log, state.step)}
-      <div class="legend"><span><span class="swatch" style="background:${botColor(botA.id)}"></span>${esc(botA.name)} ${snap.totals[botA.id]}</span>
-      <span><span class="swatch" style="background:${botColor(botB.id)}"></span>${esc(botB.name)} ${snap.totals[botB.id]}</span>
-      <span>final ${log.totals[botA.id]} – ${log.totals[botB.id]}${winnerName ? ' · ' + esc(winnerName) : ' · draw'}</span></div></div>
-    <div class="panel"><h3>${isReplay ? 'Replay log — latest orders' : 'Duel log — latest orders'}</h3>
-      <table><tr><th>Order</th><th>Size</th><th>Ceiling</th><th>Bids (Seat 1 vs 2)</th><th>Result</th></tr>
-      ${logRows || '<tr><td colspan="5" class="muted">No orders revealed yet.</td></tr>'}</table></div>
+  <div class="replay-grid">
+    <div class="panel">${detail}</div>
+    <div class="panel"><h3>🧾 Order log — every result with its reason (click a row)</h3>
+      <div class="loglist" id="logList">${logRows}</div></div>
   </div>`;
 }
 
-// --- Leaderboard: round-robin of all built-in bots ---------------------------
+// --- Leaderboard: round-robin + head-to-head matrix ---------------------------
 function leaderboardScreen() {
   if (!state.league) state.league = runRoundRobin(REFERENCE_BOTS, state.leagueSeed);
   const { rows, matches } = state.league;
   const maxPts = Math.max(...rows.map((r) => r.points), 1);
+  // Head-to-head league points: each pair meets in 2 duels (listed both ways).
+  const h2h = {};
+  for (const m of matches) {
+    const key = [m.aId, m.bId].sort().join('|');
+    h2h[key] = h2h[key] || {};
+    const pa = !m.winnerId ? 1 : m.winnerId === m.aId ? 3 : 0;
+    const pb = !m.winnerId ? 1 : m.winnerId === m.bId ? 3 : 0;
+    h2h[key][m.aId] = (h2h[key][m.aId] || 0) + pa;
+    h2h[key][m.bId] = (h2h[key][m.bId] || 0) + pb;
+  }
+  const cell = (r, c) => {
+    if (r.botId === c.botId) return '<td class="diag">—</td>';
+    const pts = h2h[[r.botId, c.botId].sort().join('|')][r.botId];
+    const bg = pts >= 6 ? 'rgba(74,222,128,.35)' : pts >= 3 ? 'rgba(250,204,21,.22)' : pts > 0 ? 'rgba(251,146,60,.22)' : 'rgba(248,113,113,.25)';
+    return `<td style="background:${bg}"><b>${pts}</b></td>`;
+  };
   return `<div class="controls">
-      <div><label>League seed</label><input type="text" id="leagueSeed" value="${esc(state.leagueSeed)}" size="14"></div>
+      <div><label>League seed</label><input type="text" id="leagueSeed" value="${esc(state.leagueSeed)}" size="13"></div>
       <button class="act" id="runLeague">Run round-robin</button>
       <span class="muted">${REFERENCE_BOTS.length} bots · every pair listed both ways · each duel plays
-      both seat orders · <b>${matches.length} duels</b> · ${matches.length * 60} orders judged</span>
+      both seat orders · <b>${matches.length} duels</b> · ${matches.length * 60} orders judged · same seed → same table</span>
     </div>
   <div class="grid2">
     <div class="panel"><h2>🏆 Leaderboard</h2>
-      <table><tr><th># Bot</th><th>W</th><th>D</th><th>L</th><th>League pts</th><th>Avg score</th></tr>
+      <table><tr><th># Bot</th><th>W</th><th>D</th><th>L</th><th>League pts (3/1)</th><th>Avg score</th><th>Profit/cap</th></tr>
       ${rows.map((r) => `<tr><td><span class="swatch" style="background:${botColor(r.botId)}"></span>
         <b>${r.rank}. ${esc(r.botName)}</b></td><td>${r.wins}</td><td>${r.draws}</td><td>${r.losses}</td>
-        <td><b>${r.points}</b></td><td>${r.avgScore.toFixed(1)}</td></tr>`).join('')}
+        <td class="ptsbar"><span class="fill" style="width:${r.points / maxPts * 100}%;background:${botColor(r.botId)}"></span><b>${r.points} pts</b></td>
+        <td>${r.avgScore.toFixed(1)}</td><td>${(r.scoreSum / Math.max(1, r.capacitySpent)).toFixed(2)}</td></tr>`).join('')}
       </table>
-      <p class="muted">League points: <b>3 per win, 1 per draw</b>. Average score is the mean
-      two-leg total per duel. Same league seed → same table, always.</p>
-      ${rows.map((r) => `<div class="bar-row"><span>${esc(r.botName)}</span>
-        <div class="bar-track"><div class="bar-fill" style="width:${r.points / maxPts * 100}%;background:${botColor(r.botId)}"></div></div>
-        <span>${r.points} pts</span></div>`).join('')}
+      <p class="muted" style="margin:6px 0 0">League points: <b>3 per win, 1 per draw</b>, 10 duels each.
+      Avg score = mean two-leg total. Profit/cap = points earned per capacity unit spent —
+      the efficiency title, separate from the league title.</p>
     </div>
-    <div class="panel"><h2>How each bot plays</h2>
-      <table><tr><th>Bot</th><th>Win rate</th><th>Avg bid</th><th>Orders won</th><th>Capacity spent</th></tr>
-      ${rows.map((r) => `<tr><td><b>${esc(r.botName)}</b></td><td>${Math.round(r.winRate * 100)}%</td>
-        <td>${r.avgBid.toFixed(1)}</td><td>${r.ordersWon}</td><td>${r.capacitySpent}</td></tr>`).join('')}
+    <div class="panel"><h2>⚔ Head-to-head matrix</h2>
+      <table class="matrix"><tr><th>pts vs →</th>${rows.map((c) =>
+        `<th style="color:${botColor(c.botId)}">${esc(c.botName.replace(/ v\d$/, ''))}</th>`).join('')}</tr>
+      ${rows.map((r) => `<tr><td><span class="swatch" style="background:${botColor(r.botId)}"></span>${esc(r.botName.replace(/ v\d$/, ''))}</td>
+        ${rows.map((c) => cell(r, c)).join('')}</tr>`).join('')}
       </table>
-      ${BOT_FAMILIES.map((f) => `<p class="muted" style="margin:7px 0">
-        <span class="swatch" style="background:${f.color}"></span><b style="color:#fff">${f.name}</b> — ${esc(f.blurb)}</p>`).join('')}
+      <p class="muted" style="margin:6px 0 0">League points each bot took from that opponent across
+      their 2 duels (max 6). Green = swept the pair, red = took nothing.</p>
     </div>
   </div>
-  <div class="panel" style="margin-top:14px"><h3>Every league duel (seed + log hash — open any of them in Replay)</h3>
+  <div class="stylechips">
+    ${BOT_FAMILIES.map((f) => {
+      const r = rows.find((x) => x.botId === f.family + '-v1');
+      return `<div class="stylechip">${avatarSVG(makeBotVersion(f, 1))}
+        <div><b>${f.name}</b> · ${Math.round(r.winRate * 100)}% wins · avg bid ${r.avgBid.toFixed(1)}<br>${esc(f.blurb)}</div></div>`;
+    }).join('')}
+  </div>
+  <details><summary>Every league duel — seed + log hash (open any in Replay)</summary>
     <div class="scrollbox"><table><tr><th>Match</th><th>Seed</th><th>Log hash</th><th>Total</th><th>Winner</th></tr>
     ${matches.map((m) => `<tr><td>${esc(botById(m.aId).name)} vs ${esc(botById(m.bId).name)}</td>
       <td><code>${esc(m.seed)}</code></td><td><code>#${m.hash}</code></td>
       <td>${m.totals[m.aId]} – ${m.totals[m.bId]}</td>
       <td>${m.winnerId ? esc(botById(m.winnerId).name) : 'draw'}</td></tr>`).join('')}
-    </table></div></div>`;
+    </table></div></details>`;
 }
 
 // --- Version comparison: X vs Y, same three opponents, same seeds ------------
 function compareScreen() {
-  const family = BOT_FAMILIES.find((f) => f.family === state.compareFamily) || BOT_FAMILIES[2];
+  const family = BOT_FAMILIES.find((f) => f.family === state.compareFamily) || BOT_FAMILIES[0];
   if (!state.compare || state.compare.family !== family.family || state.compare.seedsKey !== state.compareSeeds) {
     const opponents = REFERENCE_BOTS.filter((b) => b.family !== family.family).slice(0, 3);
     const seeds = state.compareSeeds.split(',').map((s) => s.trim()).filter(Boolean);
@@ -301,44 +515,57 @@ function compareScreen() {
   const verdict = c.diff > 0 ? `✅ v2 is better by ${c.diff} points`
     : c.diff < 0 ? `⚠ v2 is worse by ${-c.diff} points — keep v1` : '🤝 Dead even';
   const maxSum = Math.max(...c.perOpponent.flatMap((p) => [p.sumX, p.sumY]), 1);
+  const topChanged = c.changedOrders.slice(0, 7);
   return `<div class="controls">
       <div><label>Bot family</label><select id="compareFamily">
         ${BOT_FAMILIES.map((f) => `<option value="${f.family}" ${f.family === family.family ? 'selected' : ''}>${f.name}</option>`).join('')}
       </select></div>
       <div><label>Identical seeds for X and Y</label>
-        <input type="text" id="compareSeeds" value="${esc(state.compareSeeds)}" size="34"></div>
+        <input type="text" id="compareSeeds" value="${esc(state.compareSeeds)}" size="32"></div>
       <button class="act" id="runCompare">Compare v1 (X) vs v2 (Y)</button>
-      <span class="muted">Same three opponents, same seeds — only the bot version changes.</span>
+      <span class="muted">Only the version changes.</span>
     </div>
   <div class="panel">
-    <h2>${esc(family.name)} v1 (X) vs ${esc(family.name)} v2 (Y)</h2>
-    <p class="muted">${esc(family.v2note)} Opponents: <b>${c.opponents.map(esc).join(', ')}</b> ·
-      seeds: <code>${c.seeds.map(esc).join(', ')}</code> · ${c.perOpponent.length * c.seeds.length} duels per version.</p>
+    <h2 style="display:flex;align-items:center;gap:12px">${avatarSVG(makeBotVersion(family, 2))}
+      ${esc(family.name)} v1 (X) vs ${esc(family.name)} v2 (Y)
+      <span class="muted" style="font-size:15px">${esc(family.v2note)}</span></h2>
     <div class="versus">${c.totalX} <span style="color:#8fa6d4">vs</span> ${c.totalY}
       <span class="${c.diff >= 0 ? 'delta-pos' : 'delta-neg'}">(${c.diff >= 0 ? '+' : ''}${c.diff})</span></div>
-    <p style="text-align:center;font-size:21px;font-weight:900;margin:4px 0">${verdict}
-      <span class="muted">· duel wins X ${c.winsX} · Y ${c.winsY} · draws X ${c.drawsX} / Y ${c.drawsY}</span></p>
-    ${c.perOpponent.map((p) => `
-      <div class="bar-row"><span>vs ${esc(p.opponent)} v1</span>
+    <p style="text-align:center;font-size:20px;font-weight:900;margin:2px 0 8px">${verdict}
+      <span class="muted">· duel wins X ${c.winsX} · Y ${c.winsY} · draws X ${c.drawsX} / Y ${c.drawsY}
+      · opponents ${c.opponents.map(esc).join(', ')} · seeds <code>${c.seeds.map(esc).join(', ')}</code></span></p>
+    <div class="grid3">
+    ${c.perOpponent.map((p) => `<div>
+      <div class="bar-row" style="grid-template-columns:104px 1fr 52px"><span>vs ${esc(p.opponent.replace(/ v\d$/, ''))} v1</span>
         <div class="bar-track"><div class="bar-fill" style="width:${p.sumX / maxSum * 100}%;background:#64748b"></div></div><span>${p.sumX}</span></div>
-      <div class="bar-row"><span>vs ${esc(p.opponent)} v2</span>
+      <div class="bar-row" style="grid-template-columns:104px 1fr 52px"><span>vs ${esc(p.opponent.replace(/ v\d$/, ''))} v2</span>
         <div class="bar-track"><div class="bar-fill" style="width:${p.sumY / maxSum * 100}%;background:${family.color}"></div></div>
-        <span>${p.sumY} <span class="${p.diff >= 0 ? 'delta-pos' : 'delta-neg'}">${p.diff >= 0 ? '+' : ''}${p.diff}</span></span></div>`).join('')}
+        <span>${p.sumY} <span class="${p.diff >= 0 ? 'delta-pos' : 'delta-neg'}">${p.diff >= 0 ? '+' : ''}${p.diff}</span></span></div>
+    </div>`).join('')}
+    </div>
   </div>
-  <div class="panel" style="margin-top:14px">
-    <h3>Orders where the result changed — ${c.changedOrders.length} of ${c.perOpponent.length * c.seeds.length * 60} (biggest swings first)</h3>
-    <div class="scrollbox"><table>
+  <div class="panel" style="margin-top:10px">
+    <h3>🔀 Orders where the result changed — biggest ${topChanged.length} of ${c.changedOrders.length} changed
+      (of ${c.perOpponent.length * c.seeds.length * 60} orders, identical seeds)</h3>
+    <table>
       <tr><th>Opponent</th><th>Seed</th><th>Order</th><th>Size / ceiling</th><th>X (v1)</th><th>Y (v2)</th><th>Profit Δ</th></tr>
-      ${c.changedOrders.slice(0, 40).map((o) => `<tr>
+      ${topChanged.map((o) => `<tr>
         <td>${esc(o.opponent)}</td><td><code>${esc(o.seed)}</code></td><td>L${o.leg} #${o.index + 1}</td>
         <td>${o.capacity}u / ≤${o.ceiling}</td>
         <td>${o.x.bid === null ? 'pass' : 'bid ' + o.x.bid}${o.x.won ? ' ★ +' + o.x.profit : ''}</td>
         <td>${o.y.bid === null ? 'pass' : 'bid ' + o.y.bid}${o.y.won ? ' ★ +' + o.y.profit : ''}</td>
         <td class="${o.profitDiff >= 0 ? 'delta-pos' : 'delta-neg'}">${o.profitDiff >= 0 ? '+' : ''}${o.profitDiff}</td></tr>`).join('')}
-    </table></div>
-    <p class="muted" style="margin-bottom:0">Developer: a bot is <code>bid(state) → integer | null</code> —
-      full interface, JSON export/import of a duel log, and add-your-own-bot on the
-      <b>&lt;/&gt; Developer</b> tab.</p>
+    </table>
+    <details><summary>All ${c.changedOrders.length} changed orders</summary>
+      <div class="scrollbox"><table>
+        <tr><th>Opponent</th><th>Seed</th><th>Order</th><th>Size / ceiling</th><th>X (v1)</th><th>Y (v2)</th><th>Profit Δ</th></tr>
+        ${c.changedOrders.map((o) => `<tr>
+          <td>${esc(o.opponent)}</td><td><code>${esc(o.seed)}</code></td><td>L${o.leg} #${o.index + 1}</td>
+          <td>${o.capacity}u / ≤${o.ceiling}</td>
+          <td>${o.x.bid === null ? 'pass' : 'bid ' + o.x.bid}${o.x.won ? ' ★ +' + o.x.profit : ''}</td>
+          <td>${o.y.bid === null ? 'pass' : 'bid ' + o.y.bid}${o.y.won ? ' ★ +' + o.y.profit : ''}</td>
+          <td class="${o.profitDiff >= 0 ? 'delta-pos' : 'delta-neg'}">${o.profitDiff >= 0 ? '+' : ''}${o.profitDiff}</td></tr>`).join('')}
+      </table></div></details>
   </div>`;
 }
 
@@ -368,7 +595,7 @@ export const myBot = {
     return bid &lt;= state.order.ceiling ? bid : null;
   },
 };</pre>
-      <h3 style="margin-top:14px">Add your bot and duel it now</h3>
+      <h3 style="margin-top:12px">Add your bot and duel it now</h3>
       <div class="controls" style="margin:0 0 8px">
         <div><label>Bot name</label><input type="text" id="customName" value="MyBot" size="12"></div>
         <button class="act" id="addBot">Add bot to arena</button>
@@ -390,7 +617,7 @@ return bid &lt;= state.order.ceiling ? bid : null;</textarea>
         <button class="act ghost" id="downloadLog">Download .json</button>
         <button class="act" id="importLog">Import &amp; open replay</button>
       </div>
-      <textarea id="logJson" rows="18" placeholder="Export fills this box — or paste a duel log here and import it."></textarea>
+      <textarea id="logJson" rows="17" placeholder="Export fills this box — or paste a duel log here and import it."></textarea>
       <p class="muted">Determinism contract: <code>runDuel(seed, botA, botB)</code> always
       returns the identical log and hash. The engine (<code>duel-engine.js</code>) and the
       six reference bots (<code>reference-bots.js</code>) ship as readable source — no build
@@ -401,8 +628,8 @@ return bid &lt;= state.order.ceiling ? bid : null;</textarea>
 
 function render() {
   const screens = {
-    arena: () => duelScreen(false),
-    replay: () => duelScreen(true),
+    arena: arenaScreen,
+    replay: replayScreen,
     leaderboard: leaderboardScreen,
     compare: compareScreen,
     developer: developerScreen,
@@ -423,7 +650,7 @@ function bind() {
   const readDuelControls = () => {
     if ($('botA')) state.botAId = $('botA').value;
     if ($('botB')) state.botBId = $('botB').value;
-    if ($('seedInput')) state.seed = $('seedInput').value.trim() || 'arena-42';
+    if ($('seedInput')) state.seed = $('seedInput').value.trim() || 'arena-350';
   };
   if ($('newDuel')) $('newDuel').onclick = () => { readDuelControls(); newDuel(0); render(); };
   if ($('openReplay')) $('openReplay').onclick = () => { readDuelControls(); newDuel(0); render(); };
@@ -496,9 +723,12 @@ function bind() {
     }
     render();
   };
+  // Keep the current replay log row in view inside its own scroll box.
+  const cur = $('logCur'), list = $('logList');
+  if (cur && list) list.scrollTop = Math.max(0, cur.offsetTop - list.offsetTop - 64); // snap: 2 full rows above current
 }
 
-// Boot: curated defaults double as screenshot states (?shot=arena|replay|
-// leaderboard|compare&seed=arena-42&step=11).
+// Boot: curated defaults double as screenshot states
+// (?shot=arena|replay|leaderboard|compare&seed=arena-350&step=38&a=taktik-v1&b=marge-v1).
 newDuel(state.step);
 render();
