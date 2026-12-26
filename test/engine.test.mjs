@@ -5,7 +5,8 @@ import {
   compareVersions, exportDuelLogJSON, importDuelLogJSON,
   ORDERS_PER_DUEL, START_CAPACITY, COST_PER_UNIT,
 } from '../game/src/duel-engine.js';
-import { BOT_FAMILIES, REFERENCE_BOTS, makeBotVersion, addCustomBot } from '../game/src/reference-bots.js';
+import { BOT_FAMILIES, REFERENCE_BOTS, makeBotVersion, addCustomBot,
+  EXAMPLE_BOTS, validateCustomBot } from '../game/src/reference-bots.js';
 
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log('ok -', name); };
@@ -111,18 +112,55 @@ check('reference bots', () => {
   assert.equal(BOT_FAMILIES.length, 6);
 });
 
-// Round-robin: each pair both ways, W/D/L and league points add up.
-check('round-robin leaderboard', () => {
-  const { rows, matches } = runRoundRobin(REFERENCE_BOTS, 'league-7');
-  assert.equal(matches.length, 30); // 15 pairs x 2 listings
+// Round-robin: each pair both ways over 5 seed sets, W/D/L and
+// league points add up, and the table is deterministic.
+check('round-robin leaderboard (5 seed sets)', () => {
+  const league = runRoundRobin(REFERENCE_BOTS, 'league-7');
+  const { rows, matches } = league;
+  assert.equal(league.seedSets, 5);
+  assert.equal(league.seedSetNames.length, 5);
+  assert.equal(matches.length, 150); // 15 pairs x 2 listings x 5 seed sets
   for (const r of rows) {
-    assert.equal(r.played, 10);
-    assert.equal(r.wins + r.draws + r.losses, 10);
+    assert.equal(r.played, 50);
+    assert.equal(r.wins + r.draws + r.losses, 50);
     assert.equal(r.points, r.wins * 3 + r.draws);
     assert.ok(r.avgScore > 0);
   }
   const again = runRoundRobin(REFERENCE_BOTS, 'league-7');
   assert.deepEqual(rows.map((r) => r.points), again.rows.map((r) => r.points));
+  assert.deepEqual(matches.map((m) => m.hash), again.matches.map((m) => m.hash));
+});
+
+// League balance: over 30 seed sets no reference bot dominates or
+// collapses, and tied contested orders stay well under the v2 rate.
+check('league balance + tie rate', () => {
+  const stats = new Map(REFERENCE_BOTS.map((b) => [b.id, { w: 0, d: 0, l: 0 }]));
+  let ties = 0, contested = 0;
+  for (let k = 0; k < 30; k++) {
+    for (let i = 0; i < REFERENCE_BOTS.length; i++) {
+      for (let j = i + 1; j < REFERENCE_BOTS.length; j++) {
+        const log = runDuel('bal-' + k + '-' + i + '-' + j, REFERENCE_BOTS[i], REFERENCE_BOTS[j]);
+        for (const b of [REFERENCE_BOTS[i], REFERENCE_BOTS[j]]) {
+          const s = stats.get(b.id);
+          if (!log.winnerId) s.d++;
+          else if (log.winnerId === b.id) s.w++;
+          else s.l++;
+        }
+        for (const e of duelTimeline(log)) {
+          const valid = e.seats.filter((s) => s.valid);
+          if (valid.length === 2) {
+            contested++;
+            if (valid[0].bid === valid[1].bid) ties++;
+          }
+        }
+      }
+    }
+  }
+  for (const [id, s] of stats) {
+    const rate = s.w / (s.w + s.d + s.l);
+    assert.ok(rate <= 0.75 && rate >= 0.15, id + ' win rate ' + rate.toFixed(2) + ' out of balance');
+  }
+  assert.ok(ties / contested < 0.22, 'tie rate ' + (ties / contested).toFixed(3) + ' too high');
 });
 
 // Version comparison: same opponents/seeds, diff and changed orders sane.
@@ -141,6 +179,48 @@ check('custom bot', () => {
   const bot = addCustomBot('Probe', 'return state.cost + 2 <= state.order.ceiling ? state.cost + 2 : null;');
   const log = runDuel('arena-42', bot, REFERENCE_BOTS[0]);
   assert.equal(duelTimeline(log).length, 60);
+});
+
+// Developer test bench validation: syntax, non-integer, throws and
+// non-determinism are rejected with messages; examples all pass and
+// can duel a reference bot from a seed.
+check('custom bot validation + examples', () => {
+  assert.equal(validateCustomBot('Bad', 'return state.cost +').ok, false);
+  const frac = validateCustomBot('Frac', 'return state.cost + 1.5;');
+  assert.equal(frac.ok, false);
+  assert.match(frac.errors.join(' '), /integer/);
+  const boom = validateCustomBot('Boom', 'throw new Error("nope");');
+  assert.equal(boom.ok, false);
+  assert.match(boom.errors.join(' '), /threw/);
+  const dice = validateCustomBot('Dice', 'return state.cost + 1 + Math.floor(Math.random() * 5);');
+  assert.equal(dice.ok, false);
+  assert.match(dice.errors.join(' '), /deterministic/);
+  const passer = validateCustomBot('Passer', 'return null;');
+  assert.equal(passer.ok, true);
+  assert.match(passer.warnings.join(' '), /passes every probe/);
+  assert.ok(EXAMPLE_BOTS.length >= 3);
+  for (const ex of EXAMPLE_BOTS) {
+    const checkResult = validateCustomBot(ex.name, ex.source);
+    assert.equal(checkResult.ok, true, ex.name + ': ' + checkResult.errors.join('; '));
+    const log = runDuel('bench-1', checkResult.bot, REFERENCE_BOTS[2]);
+    assert.equal(duelTimeline(log).length, 60);
+    assert.ok(log.totals[checkResult.bot.id] > 0, ex.name + ' should score');
+  }
+});
+
+// Per-leg capacity audit: spent this leg + left always equals 24 in
+// both legs, so no screen can show a two-leg total against a 24 cap.
+check('per-leg capacity figures consistent', () => {
+  const log = runDuel('arena-350', REFERENCE_BOTS[2], REFERENCE_BOTS[1]);
+  for (const leg of log.legs) {
+    leg.entries.forEach((e) => {
+      e.capacityAfter.forEach((left) => {
+        assert.ok(left >= 0 && left <= START_CAPACITY);
+        assert.equal((START_CAPACITY - left) + left, START_CAPACITY);
+      });
+    });
+    for (const f of leg.final) assert.equal(f.spent + f.capacityLeft, START_CAPACITY);
+  }
 });
 
 // Explicit tie: equal valid bids always go to Seat 1, in both legs

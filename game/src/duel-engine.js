@@ -218,17 +218,21 @@ export function importDuelLogJSON(text) {
 
 // --- leaderboard: round-robin, each pair in both seat orders ----------------
 // Every duel already plays both seat assignments; the league additionally
-// runs each pair listed both ways (A-vs-B and B-vs-A) on paired seeds.
-export function runRoundRobin(bots, baseSeed) {
+// runs each pair listed both ways (A-vs-B and B-vs-A), averaged over a
+// fixed set of seed sets (default 5) so one lucky order sequence cannot
+// crown a bot. Fully deterministic: same base seed, same table.
+export function runRoundRobin(bots, baseSeed, seedSets = 5) {
   const table = new Map(bots.map((b) => [b.id, {
     botId: b.id, botName: b.name, played: 0, wins: 0, draws: 0, losses: 0,
     points: 0, scoreSum: 0, ordersWon: 0, capacitySpent: 0, bidsPlaced: 0, bidSum: 0,
   }]));
   const matches = [];
-  for (let i = 0; i < bots.length; i++) {
+  const seedSetNames = Array.from({ length: seedSets }, (_, k) => baseSeed + '#' + (k + 1));
+  for (let k = 0; k < seedSets; k++) {
+   for (let i = 0; i < bots.length; i++) {
     for (let j = i + 1; j < bots.length; j++) {
       for (const [x, y, tag] of [[bots[i], bots[j], 'ab'], [bots[j], bots[i], 'ba']]) {
-        const log = runDuel(baseSeed + '-' + x.id + '-vs-' + y.id + '-' + tag, x, y);
+        const log = runDuel(baseSeed + '-' + x.id + '-vs-' + y.id + '-' + tag + '-s' + (k + 1), x, y);
         matches.push({ aId: x.id, bId: y.id, seed: log.seed, hash: log.hash, totals: log.totals, winnerId: log.winnerId });
         for (const bot of [x, y]) {
           const row = table.get(bot.id);
@@ -249,6 +253,7 @@ export function runRoundRobin(bots, baseSeed) {
         }
       }
     }
+   }
   }
   const rows = [...table.values()].map((r) => ({
     ...r,
@@ -257,7 +262,7 @@ export function runRoundRobin(bots, baseSeed) {
     winRate: r.played ? r.wins / r.played : 0,
   })).sort((p, q) => q.points - p.points || q.avgScore - p.avgScore || p.botName.localeCompare(q.botName));
   rows.forEach((r, i) => { r.rank = i + 1; });
-  return { rows, matches, baseSeed: String(baseSeed) };
+  return { rows, matches, baseSeed: String(baseSeed), seedSets, seedSetNames };
 }
 
 // --- version comparison: X vs Y against the same opponents, same seeds ------
